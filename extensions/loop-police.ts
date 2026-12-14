@@ -207,6 +207,8 @@ const cfg: typeof DEFAULTS & Record<string, number | string> = (() => {
 })();
 
 export default function (pi: ExtensionAPI) {
+  let pendingRecovery: string | null = null;
+  let recoveryRunStarting = false;
   let streamAborted = false;
   let cleanStreamPrefix: string | null = null;
   let lastCheckedLen = 0;
@@ -328,7 +330,22 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.on("agent_start", reset);
+  pi.on("agent_start", () => {
+    if (recoveryRunStarting) {
+      recoveryRunStarting = false;
+      return;
+    }
+    pendingRecovery = null;
+    reset();
+  });
+
+  pi.on("agent_settled", () => {
+    if (!pendingRecovery) return;
+    const content = pendingRecovery;
+    pendingRecovery = null;
+    recoveryRunStarting = true;
+    pi.sendMessage({ customType: "loop-police", content, display: true }, { triggerTurn: true });
+  });
 
   pi.on("turn_start", (event) => {
     turnIndex = event.turnIndex;
@@ -344,14 +361,13 @@ export default function (pi: ExtensionAPI) {
     // toolHistory / bannedCalls also persist across turns (reset on agent_start).
   });
 
-  // Only aborts here; message_end decides which recovery message to send
+  // Marks the stream as looping; message_end decides which recovery message to send
   // (escalated vs. normal) so a single turn is triggered, not two.
-  function abortStream(cleanPrefix: string, contentIndex: number | null, ctx: { abort(): void }) {
+  function abortStream(cleanPrefix: string, contentIndex: number | null) {
     streamAborted = true;
     cleanStreamPrefix = cleanPrefix;
     loopContentIndex = contentIndex;
     consecutiveLoopCount++;
-    ctx.abort();
   }
 
   pi.on("message_update", (event, ctx) => {
@@ -388,7 +404,7 @@ export default function (pi: ExtensionAPI) {
           if (repeat) {
             loopStream = "thinking";
             loopKind = kind;
-            return abortStream(repeat.cleanPrefix, contentIndex, ctx);
+            return abortStream(repeat.cleanPrefix, contentIndex);
           }
         }
       }
@@ -423,7 +439,7 @@ export default function (pi: ExtensionAPI) {
           if (repeat) {
             loopStream = "output";
             loopKind = kind;
-            abortStream(repeat.cleanPrefix, contentIndex, ctx);
+            abortStream(repeat.cleanPrefix, contentIndex);
           }
         }
       }
@@ -483,10 +499,7 @@ export default function (pi: ExtensionAPI) {
       }
       const survivor = loopStream === "thinking" ? prefix : extractThinking(event.message);
       if (survivor) lastThinking = survivor;
-      pi.sendMessage(
-        { customType: "loop-police", content: withSuffix(advice), display: true },
-        { triggerTurn: true }
-      );
+      pendingRecovery = withSuffix(advice);
       return { message: cleaned };
     }
 
@@ -583,9 +596,13 @@ export default function (pi: ExtensionAPI) {
 
   // Keep persisted transcripts available for postmortems, but never replay
   // reasoning already identified as a doom loop into a future model request.
-  pi.on("context", (event) => ({
-    messages: event.messages.map((message: any) => sanitizeTaintedThinking(message, taintedThinking)),
-  }));
+  pi.on("context", (event) => {
+    const messages = event.messages.map((message: any) => sanitizeTaintedThinking(message, taintedThinking));
+    if (!pendingRecovery) return { messages };
+    const text = pendingRecovery;
+    pendingRecovery = null;
+    return { messages: [...messages, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] };
+  });
 
   pi.on("tool_call", (event, ctx) => {
     // Tool call sequence loop — checked before the read/search counters below,
