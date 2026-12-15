@@ -207,6 +207,8 @@ const cfg: typeof DEFAULTS & Record<string, number | string> = (() => {
 })();
 
 export default function (pi: ExtensionAPI) {
+  let pendingRecovery: string | null = null;
+  let recoveryRunStarting = false;
   let streamAborted = false;
   let cleanStreamPrefix: string | null = null;
   let lastCheckedLen = 0;
@@ -328,7 +330,22 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.on("agent_start", reset);
+  pi.on("agent_start", () => {
+    if (recoveryRunStarting) {
+      recoveryRunStarting = false;
+      return;
+    }
+    pendingRecovery = null;
+    reset();
+  });
+
+  pi.on("agent_settled", () => {
+    if (!pendingRecovery) return;
+    const content = pendingRecovery;
+    pendingRecovery = null;
+    recoveryRunStarting = true;
+    pi.sendMessage({ customType: "loop-police", content, display: true }, { triggerTurn: true });
+  });
 
   pi.on("turn_start", (event) => {
     turnIndex = event.turnIndex;
@@ -344,13 +361,14 @@ export default function (pi: ExtensionAPI) {
     // toolHistory / bannedCalls also persist across turns (reset on agent_start).
   });
 
-  // Marks the stream as looping without aborting the request; message_end decides which
-  // recovery message to send (escalated vs. normal) so a single turn is triggered, not two.
-  function abortStream(cleanPrefix: string, contentIndex: number | null) {
+  // Only aborts here; message_end decides which recovery message to send
+  // (escalated vs. normal) so a single turn is triggered, not two.
+  function abortStream(cleanPrefix: string, contentIndex: number | null, ctx: { abort(): void }) {
     streamAborted = true;
     cleanStreamPrefix = cleanPrefix;
     loopContentIndex = contentIndex;
     consecutiveLoopCount++;
+    ctx.abort();
   }
 
   pi.on("message_update", (event, ctx) => {
@@ -387,7 +405,7 @@ export default function (pi: ExtensionAPI) {
           if (repeat) {
             loopStream = "thinking";
             loopKind = kind;
-            return abortStream(repeat.cleanPrefix, contentIndex);
+            return abortStream(repeat.cleanPrefix, contentIndex, ctx);
           }
         }
       }
@@ -422,7 +440,7 @@ export default function (pi: ExtensionAPI) {
           if (repeat) {
             loopStream = "output";
             loopKind = kind;
-            abortStream(repeat.cleanPrefix, contentIndex);
+            abortStream(repeat.cleanPrefix, contentIndex, ctx);
           }
         }
       }
@@ -482,10 +500,7 @@ export default function (pi: ExtensionAPI) {
       }
       const survivor = loopStream === "thinking" ? prefix : extractThinking(event.message);
       if (survivor) lastThinking = survivor;
-      pi.sendMessage(
-        { customType: "loop-police", content: withSuffix(advice), display: true },
-        { triggerTurn: true }
-      );
+      pendingRecovery = withSuffix(advice);
       return { message: cleaned };
     }
 
