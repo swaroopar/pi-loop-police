@@ -29,7 +29,7 @@ leaves a distinct trace:
 | File read ceiling | blocked call with `loop-police: file read {count}x total — {path}` + `⚠️ FILE READ CEILING` warning (sessions from < 1.12.0 may also show the removed same-range detector: `loop-police: file read {count}x — {path}` + `⚠️ FILE READ LOOP`) |
 | Redundant re-read | blocked call whose result is the `⚠️ REDUNDANT RE-READ` message (`{count}` of the last `{window}` reads were repeats) — in place, no separate warning turn |
 | Search spiral | blocked call with `loop-police: search spiral "{pattern}"` + `⚠️ SEARCH EXPANSION SPIRAL` warning |
-| Tool call loop | blocked call whose result is the `⚠️ TOOL CALL LOOP` message (`{windowSize}`-call sequence) — no separate warning turn |
+| Tool call loop | blocked call whose result is the `⚠️ TOOL CALL LOOP` message (`{windowSize}`-call sequence) — no separate warning turn; when the same blocked call was re-sent `TOOL_LOOP_ESCALATE` times in a row the result is `⚠️ TOOL CALL LOOP ({count}x, IGNORED)` instead |
 | Re-derived reasoning | assistant thinking replaced entirely by `[REDERIVED REASONING — trimmed by loop-police: …]` + a `⚠️ REDERIVED REASONING` warning, or `⚠️ STUCK ({count}x)` when it repeated |
 
 Note: the user may have customized the `MSG_*` templates, so match on the
@@ -49,7 +49,7 @@ If none is readable, use the defaults: `THINKING_WINDOW=80`,
 `FINGERPRINT_LEN=60`, `SEMANTIC_THRESHOLD=3`, `STAGNATION_WINDOW=4`,
 `STAGNATION_THRESHOLD=0.85`, `FILE_SCAN_LIMIT=20`, `REREAD_WINDOW=10`,
 `REREAD_RATIO=0.4`, `SEARCH_EXPAND_LIMIT=3`,
-`CONSECUTIVE_LOOP_LIMIT=2`, `TOOL_LOOP_BAN=1`, `REDERIVE_THRESHOLD=0.85`. (Configs written before 1.8.0
+`CONSECUTIVE_LOOP_LIMIT=2`, `TOOL_LOOP_BAN=1`, `TOOL_LOOP_ESCALATE=2`, `REDERIVE_THRESHOLD=0.85`. (Configs written before 1.8.0
 may still show the old names `MIN_THINKING_WINDOW`, `MIN_OUTPUT_WINDOW`,
 `MAX_THINKING_WINDOW`, `CHECK_STRIDE`, `PARA_FINGERPRINT_LEN`,
 `PARA_LOOP_THRESHOLD` — they map 1:1 onto the new ones and are migrated
@@ -147,7 +147,7 @@ Map each non-justified verdict to a config change:
 | Redundant re-read FP | raise `REREAD_RATIO` (0.4 → 0.5–0.6); for huge files also suggest targeted greps instead of paging back in; `REREAD_WINDOW=0` only if the user explicitly wants it off |
 | Search spiral FP | raise `SEARCH_EXPAND_LIMIT` (3 → 5) — monorepos and multi-package repos usually need this |
 | Tool loop FP (polling) | no threshold key exists; recommend the agent interleave a different call between polls, or `/loop-police reset`; do NOT recommend raising `TOOL_LOOP_BAN` here (and only suggest `TOOL_LOOP_BAN=0` — detector off — if the user explicitly wants it gone) |
-| Tool loop ineffective (model keeps re-issuing the blocked call) | `TOOL_LOOP_BAN=2` |
+| Tool loop ineffective (model keeps re-issuing the blocked call) | check `TOOL_LOOP_ESCALATE` is on (default `2`) and whether `({count}x, IGNORED)` results also get ignored; if so, reword `MSG_TOOL_LOOP_ESCALATED` for this model or use `TOOL_LOOP_BAN=2` |
 | Semantic FP (thinking or output) | raise `SEMANTIC_THRESHOLD` (3 → 4–5) and/or `FINGERPRINT_LEN` (60 → 100); raise `PARA_MIN_LEN` if short bullets collided |
 | Character FP | raise `THINKING_WINDOW` (80 → 120–160) |
 | Output loop FP | raise `OUTPUT_WINDOW` (100 → 200–400); `OUTPUT_WINDOW=0` only if the user explicitly wants it off |

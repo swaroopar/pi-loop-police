@@ -19,6 +19,7 @@ const CONFIG_PATH = join(EXT_DIR, "loop-police.json");
 //   REREAD_WINDOW=0          → redundant re-read window off
 //   CONSECUTIVE_LOOP_LIMIT=0 → escalated consecutive-loop message off
 //   TOOL_LOOP_BAN=0          → tool call sequence loop off
+//   TOOL_LOOP_ESCALATE=0     → escalated tool-loop message off
 //   REDERIVE_THRESHOLD=0     → re-derived reasoning guard off
 const NUMERIC_DEFAULTS = {
   THINKING_WINDOW: 80,
@@ -40,6 +41,9 @@ const NUMERIC_DEFAULTS = {
   TOOL_LOOP_BAN: 1, // 0 = detector off;
   //                   1 = block identical call only while repeated back-to-back;
   //                   2 = ban that exact call for the rest of the session
+  TOOL_LOOP_ESCALATE: 2, // the same blocked call re-sent this many times in a row
+  //                        (no allowed call in between) gets MSG_TOOL_LOOP_ESCALATED
+  //                        instead of MSG_TOOL_LOOP; 0 = off
   REDERIVE_THRESHOLD: 0.85, // after any detection, thinking this Jaccard-similar
   //                           to the reasoning that led to it is trimmed from
   //                           context — small models otherwise re-read their own
@@ -75,6 +79,7 @@ const STRING_DEFAULTS = {
 //   MSG_SEARCH_SPIRAL    → {pattern} {paths}
 //   MSG_REREAD           → {path} {count} {window}
 //   MSG_TOOL_LOOP        → {windowSize}
+//   MSG_TOOL_LOOP_ESCALATED → {count}
 //   MSG_STUCK            → {count}
 // MSG_SUFFIX, when non-empty, is appended (after a blank line) to EVERY
 // recovery message — use it to point the model at an advisor, e.g.
@@ -100,6 +105,8 @@ const MESSAGE_DEFAULTS = {
     '⚠️ REDUNDANT RE-READ: "{path}" was already read this session and has not changed since — its content is in your context. {count} of your last {window} reads were re-reads of files you already have; you are re-reading instead of progressing. This call was blocked. Work from what is already in context, and if you are losing track of progress, write down what you have covered so far and continue with what is left.',
   MSG_TOOL_LOOP:
     "⚠️ TOOL CALL LOOP: The same sequence of {windowSize} tool call(s) is repeating identically and has been blocked — this exact call did NOT run and will keep being blocked if you repeat it. It produced no new result last time and won't now. Change your approach: try a different command, or use what you already learned to move forward.",
+  MSG_TOOL_LOOP_ESCALATED:
+    "⚠️ TOOL CALL LOOP ({count}x, IGNORED): You have sent this exact blocked call {count} times in a row. It did NOT run and will NEVER run — sending it again changes nothing. Do NOT send this call again. Your next step must be ONE of: (a) a different tool, or the same tool with different arguments that tests a new idea; or (b) stop calling tools — state what you were trying to do, what you already know, and what blocks you, and ask the user how to proceed.",
   MSG_REDERIVED:
     "⚠️ REDERIVED REASONING: You just re-derived the same reasoning that led to a loop-police detection, so it has been trimmed from your context. Do NOT reconstruct it. Take a DIFFERENT concrete action, or report the blocker to the user and ask how to proceed.",
   MSG_STUCK:
@@ -222,6 +229,10 @@ export default function (pi: ExtensionAPI) {
   let outputSem = newSemanticState();
   let toolHistory: string[] = [];
   let bannedCalls = new Set<string>();
+  // Escalation for the tool call loop: how many times in a row the model has
+  // re-sent the same blocked call with no allowed call in between.
+  let toolLoopStreak = 0;
+  let lastBlockedToolHash = "";
   let thinkingHistory: string[] = [];
   let taintedThinking = new Set<string>();
   let fileReadTotals = new Map<string, number>(); // path → reads that actually ran, all ranges
@@ -260,6 +271,8 @@ export default function (pi: ExtensionAPI) {
     loopContentIndex = null;
     toolHistory = [];
     bannedCalls = new Set();
+    toolLoopStreak = 0;
+    lastBlockedToolHash = "";
     thinkingHistory = [];
     taintedThinking = new Set();
     fileReadTotals = new Map();
@@ -608,6 +621,30 @@ export default function (pi: ExtensionAPI) {
     // back as the tool result, so the model must pivot within the same turn.
     // No new turn, and other (different) tools are left available.
     const hash = hashToolCall(event.toolName, event.input);
+    // A blocked call re-sent right after its own block raises the streak; once
+    // it reaches TOOL_LOOP_ESCALATE the plain warning evidently did not work,
+    // so the stronger MSG_TOOL_LOOP_ESCALATED replaces it.
+    const blockToolLoop = (windowSize: number, banned: boolean, notice: string) => {
+      toolLoopStreak = hash === lastBlockedToolHash ? toolLoopStreak + 1 : 1;
+      lastBlockedToolHash = hash;
+      const escalated = cfg.TOOL_LOOP_ESCALATE > 0 && toolLoopStreak >= cfg.TOOL_LOOP_ESCALATE;
+      ctx.ui.notify(
+        escalated ? `⚠️ TOOL LOOP: same blocked call re-sent ${toolLoopStreak}x — escalated warning` : notice,
+        "warning",
+      );
+      loopArmed = true;
+      emitDetection(ctx, "tool_loop", {
+        toolName: event.toolName,
+        windowSize,
+        banned,
+        streak: toolLoopStreak,
+        escalated,
+      });
+      const message = escalated
+        ? fmt(cfg.MSG_TOOL_LOOP_ESCALATED, { count: toolLoopStreak })
+        : fmt(cfg.MSG_TOOL_LOOP, { windowSize });
+      return { block: true, reason: withSuffix(message) };
+    };
     // Exempt tools (TOOL_LOOP_EXEMPT) are never checked or blocked, but their
     // calls still enter the history (at the bottom of this handler) so they
     // break adjacency for other tools exactly as any different call does.
@@ -615,26 +652,20 @@ export default function (pi: ExtensionAPI) {
       // Permanent-ban mode (TOOL_LOOP_BAN=2): once a call has looped, that
       // exact call stays blocked for the rest of the session, no matter what.
       if (cfg.TOOL_LOOP_BAN >= 2 && bannedCalls.has(hash)) {
-        ctx.ui.notify(`⚠️ TOOL LOOP: identical call blocked (banned)`, "warning");
-        loopArmed = true;
-        emitDetection(ctx, "tool_loop", { toolName: event.toolName, windowSize: 1, banned: true });
-        return { block: true, reason: withSuffix(fmt(cfg.MSG_TOOL_LOOP, { windowSize: 1 })) };
+        return blockToolLoop(1, true, `⚠️ TOOL LOOP: identical call blocked (banned)`);
       }
       const windowSize = detectSequenceRepeat([...toolHistory, hash]);
       if (windowSize > 0) {
         if (cfg.TOOL_LOOP_BAN >= 2) bannedCalls.add(hash);
-        ctx.ui.notify(`⚠️ TOOL LOOP: ${windowSize}-call sequence repeating — blocked`, "warning");
-        loopArmed = true;
-        emitDetection(ctx, "tool_loop", {
-          toolName: event.toolName,
-          windowSize,
-          banned: cfg.TOOL_LOOP_BAN >= 2,
-        });
         // Do NOT record the blocked call: toolHistory stays at the looping state
         // so a renewed identical attempt trips the detector again in place. The
         // moment the model does something different, adjacency breaks and the
         // call is allowed again (safe for build/test/lint re-runs).
-        return { block: true, reason: withSuffix(fmt(cfg.MSG_TOOL_LOOP, { windowSize })) };
+        return blockToolLoop(
+          windowSize,
+          cfg.TOOL_LOOP_BAN >= 2,
+          `⚠️ TOOL LOOP: ${windowSize}-call sequence repeating — blocked`,
+        );
       }
     }
 
@@ -735,6 +766,8 @@ export default function (pi: ExtensionAPI) {
     // Record the allowed call in the sequence history (exempt tools included,
     // so they keep breaking adjacency). Blocked calls never reach this line.
     if (cfg.TOOL_LOOP_BAN > 0) toolHistory.push(hash);
+    toolLoopStreak = 0;
+    lastBlockedToolHash = "";
   });
 
   pi.registerCommand("loop-police", {

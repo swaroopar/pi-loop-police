@@ -80,9 +80,10 @@ Each tool call is hashed (`name` + arguments) into a history, and the extension 
 
 Because detection requires *adjacent* repetition, an interleaved different action breaks it: `build → edit → build` never trips, so legitimate re-runs after real changes are fine.
 
-Two knobs adjust this detector:
+Three knobs adjust this detector:
 
 - `TOOL_LOOP_BAN: 2` makes blocks **permanent per call** — once a specific call loops, that exact call stays blocked for the rest of the session (stronger against stubborn models, but it also blocks legitimate later re-runs). `1` (default) blocks only while the call is repeated back-to-back; `0` disables the detector.
+- `TOOL_LOOP_ESCALATE: 2` — when the model re-sends the *same blocked call* this many times in a row (no allowed call in between), the plain warning has evidently failed, so the block result switches to the stronger `MSG_TOOL_LOOP_ESCALATED` (`⚠️ TOOL CALL LOOP ({count}x, IGNORED)`): never send this call again; take a different action or stop and ask the user. The call is still only blocked, never the turn. `0` disables the escalation (always the plain message).
 - `TOOL_LOOP_EXEMPT` — comma-separated tool names (case-insensitive) that are never blocked, e.g. `"bash,run_tests"` for polling a build or re-running a flaky test. Exempt calls still enter the history, so they keep breaking adjacency for other tools.
 
 ### Re-derived reasoning guard
@@ -128,6 +129,7 @@ REREAD_WINDOW: 10           // sliding window of real reads checked for redundan
 REREAD_RATIO: 0.4           // share of the window that is re-reads of unchanged files before blocking; **0 = fires on any redundant read (most aggressive), REREAD_WINDOW=0 to disable**
 CONSECUTIVE_LOOP_LIMIT: 2   // looped turns in a row before the message escalates
 TOOL_LOOP_BAN: 1            // 0 = off · 1 = block while repeated back-to-back · 2 = session ban
+TOOL_LOOP_ESCALATE: 2       // same blocked call re-sent N times in a row → escalated message
 TOOL_LOOP_EXEMPT: ""        // tool names exempt from the tool call loop detector
 REDERIVE_THRESHOLD: 0.85    // post-detection thinking this similar to the blocked plan is trimmed
 HOOK_CMD: ""                // external command run on every detection (see Detection hooks)
@@ -158,6 +160,7 @@ Setting a detector's key to `0` turns it off entirely:
 | `REREAD_WINDOW=0` | redundant re-read window |
 | `CONSECUTIVE_LOOP_LIMIT=0` | escalated consecutive-loop message |
 | `TOOL_LOOP_BAN=0` | tool call sequence loop |
+| `TOOL_LOOP_ESCALATE=0` | escalated tool-loop message |
 | `REDERIVE_THRESHOLD=0` | re-derived reasoning guard |
 
 ### Customizing recovery messages
@@ -176,6 +179,7 @@ The text injected when a loop is detected is configurable — some models respon
 | `MSG_SEARCH_SPIRAL` | search pattern spread across too many paths | `{pattern}` `{paths}` |
 | `MSG_REREAD` | re-read of an unchanged, already-read file blocked | `{path}` `{count}` `{window}` |
 | `MSG_TOOL_LOOP` | identical tool-call sequence repeating | `{windowSize}` |
+| `MSG_TOOL_LOOP_ESCALATED` | same blocked call re-sent `TOOL_LOOP_ESCALATE` times in a row | `{count}` |
 | `MSG_REDERIVED` | post-detection reasoning re-derived and trimmed | — |
 | `MSG_STUCK` | the same blocked plan re-derived `{count}` times in a row | `{count}` |
 | `MSG_SUFFIX` | appended to **every** message above (empty by default) | — |
@@ -206,11 +210,11 @@ The payload:
   "cwd": "/path/to/project",
   "turnIndex": 12,
   "consecutiveLoops": 0,
-  "details": { "toolName": "bash", "windowSize": 3, "banned": false }
+  "details": { "toolName": "bash", "windowSize": 3, "banned": false, "streak": 1, "escalated": false }
 }
 ```
 
-`event` is one of `thinking_loop`, `semantic_loop`, `output_loop`, `output_semantic_loop`, `stagnation`, `file_scan_loop`, `redundant_reread`, `search_spiral`, `tool_loop`, `rederived_reasoning`. `model` is `null` when no model is selected. `details` is event-specific: the stream loops carry `{ stream, kind, escalated }` (`escalated: true` when the consecutive-loop message fired), `stagnation` carries `{ window, threshold }`, `file_scan_loop` `{ toolName, path, count }`, `redundant_reread` `{ toolName, path, count, window }`, `search_spiral` `{ toolName, pattern, paths }`, `tool_loop` `{ toolName, windowSize, banned }`, and `rederived_reasoning` `{ streak }`. The payload carries metadata only — never the thinking text or tool arguments; a hook that wants the transcript can read it from `sessionFile`.
+`event` is one of `thinking_loop`, `semantic_loop`, `output_loop`, `output_semantic_loop`, `stagnation`, `file_scan_loop`, `redundant_reread`, `search_spiral`, `tool_loop`, `rederived_reasoning`. `model` is `null` when no model is selected. `details` is event-specific: the stream loops carry `{ stream, kind, escalated }` (`escalated: true` when the consecutive-loop message fired), `stagnation` carries `{ window, threshold }`, `file_scan_loop` `{ toolName, path, count }`, `redundant_reread` `{ toolName, path, count, window }`, `search_spiral` `{ toolName, pattern, paths }`, `tool_loop` `{ toolName, windowSize, banned, streak, escalated }` (`streak` = times in a row this same blocked call was sent, `escalated: true` when `MSG_TOOL_LOOP_ESCALATED` was used), and `rederived_reasoning` `{ streak }`. The payload carries metadata only — never the thinking text or tool arguments; a hook that wants the transcript can read it from `sessionFile`.
 
 ### `HOOK_CMD` — run an external command
 
